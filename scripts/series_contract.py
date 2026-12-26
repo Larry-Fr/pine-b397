@@ -1,14 +1,10 @@
 """Input aliases, delivery schemas and series coverage for fig_kit."""
 from __future__ import annotations
 
-import hashlib
-import json
-import re
-import unicodedata
+import hashlib, json, re, unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any
-
 from media_probe import norm_text
 
 SCHEMA_META = {"allOf", "$schema", "$id", "title", "description", "type", "properties", "required", "additionalProperties", "items", "enum", "default", "examples"}
@@ -31,41 +27,38 @@ def _find_key(obj: Any, names: tuple[str, ...]) -> Any:
         for k, v in obj.items():
             if k in ("inputs", "meta", "constraints", "config") and isinstance(v, dict) and (found := _find_key(v, names)) is not None: return found
     return None
-
-
 def figure_rows(case: dict):
     """One interpretation of figure IDs and source paths for inspect and audit."""
     raw = _find_key(case, ("figures", "target_figures", "series", "existing_figures"))
-    if isinstance(raw, dict):
-        raw = [{"id": key, **(val if isinstance(val, dict) else {"path": val})} for key, val in raw.items()]
+    if isinstance(raw, dict): raw = [{"id": key, **(val if isinstance(val, dict) else {"path": val})} for key, val in raw.items()]
     for i, row in enumerate(raw if isinstance(raw, list) else [], 1):
-        if isinstance(row, str):
-            row = {"path": row}
-        if not isinstance(row, dict):
-            continue
-        path = next((row[k] for k in ("path", "file", "svg", "png", "source")
-                     if isinstance(row.get(k), str) and row[k]), "")
-        fid = next((str(row[k]) for k in ("id", "figure_id", "fig_id", "figure", "name")
-                    if row.get(k) not in (None, "")), Path(path).stem or f"fig_{i}")
+        if isinstance(row, str): row = {"path": row}
+        if not isinstance(row, dict): continue
+        path = next((row[k] for k in ("path", "file", "svg", "png", "source") if isinstance(row.get(k), str) and row[k]), "")
+        fid = next((str(row[k]) for k in ("id", "figure_id", "fig_id", "figure", "name") if row.get(k) not in (None, "")), Path(path).stem or f"fig_{i}")
         yield fid, path, row
 
 
-def _extract_required_files(contract_obj: Any, case_obj: dict | None = None) -> list[str]:
-    raw = []
+def _classify_required_files(contract_obj: Any, case_obj: dict | None = None) -> tuple[list[str], list[str], list[str]]:
+    raw: list[Any] = []
     for src in (contract_obj, case_obj):
-        if isinstance(src, dict) and isinstance(src.get("required_files"), list):
-            raw.extend(src["required_files"])
-    out = []
+        if isinstance(src, dict) and isinstance(src.get("required_files"), list): raw.extend(src["required_files"])
+    lit, globs, tmpls, seen = [], [], [], set()
     for item in raw:
+        if isinstance(item, dict) and (item.get("required") is False or item.get("optional") is True): continue
         p = item.strip() if isinstance(item, str) else (str(item.get("path") or item.get("file") or "").strip() if isinstance(item, dict) else "")
-        if p and p not in out:
-            out.append(p)
-    return out
+        p = re.sub(r"^(?:/app/output/|app/output/|\./)+", "", p)
+        if not p or p in seen: continue
+        seen.add(p)
+        if re.search(r"[{}<>]|\.\.\.|%\d*d|\s", p): tmpls.append(p)
+        elif any(ch in p for ch in "*?["): globs.append(p)
+        else: lit.append(p)
+    return lit, globs, tmpls
 
 
 def unwrap_output_contract(contract_obj: Any, case_obj: dict | None = None) -> dict:
     req, ftypes, cfg_files, expects_png = [], {}, [], False
-    req_files = _extract_required_files(contract_obj, case_obj)
+    lit_files, glob_pats, tmpl_paths = _classify_required_files(contract_obj, case_obj)
     def scan(node: Any, prefix: str = "") -> None:
         nonlocal expects_png
         if isinstance(node, dict):
@@ -82,7 +75,7 @@ def unwrap_output_contract(contract_obj: Any, case_obj: dict | None = None) -> d
                     scan(v, f"{prefix}.{k}" if prefix else k)
             elif "properties" not in node and "type" not in node:
                 for k, v in node.items():
-                    if k in SCHEMA_META: continue
+                    if k in SCHEMA_META or k == "required_files": continue
                     if not prefix:
                         if k not in req and not k.startswith("optional"): req.append(k)
                         ftypes[k] = type(v).__name__ if v is not None else "any"
@@ -116,24 +109,33 @@ def unwrap_output_contract(contract_obj: Any, case_obj: dict | None = None) -> d
     elif isinstance(contract_obj, dict):
         raw_fmt = "json_schema" if any(k in contract_obj for k in ("$schema", "properties", "required", "allOf")) else "dict"; scan(contract_obj)
     else: raw_fmt = "none"
-    if any(Path(rf).suffix.lower() == ".png" for rf in req_files):
-        expects_png = True
+    if any(Path(p).suffix.lower() == ".png" for p in lit_files + glob_pats): expects_png = True
     if isinstance(case_obj, dict) and isinstance(case_obj.get("expects_png_preview"), bool): expects_png = case_obj["expects_png_preview"]
-    return {"raw_format": raw_fmt, "required_fields": req, "required_files": req_files, "field_types": ftypes, "explicit_config_files": list(dict.fromkeys(cfg_files)), "expects_png_preview": expects_png}
+    cdict = contract_obj if isinstance(contract_obj, dict) else {}
+    props = cdict.get("properties") if isinstance(cdict.get("properties"), dict) else {}
+    allowed_statuses = (props.get("status") or {}).get("enum") if isinstance(props.get("status"), dict) else (cdict.get("status") if raw_fmt == "required_fields" and isinstance(cdict.get("status"), list) else [])
+    strict_keys = sorted(props.keys()) if (cdict.get("additionalProperties") is False and props) else []
+    return {"raw_format": raw_fmt, "required_fields": req, "required_files": lit_files + glob_pats + tmpl_paths,
+            "literal_files": lit_files, "glob_patterns": glob_pats, "template_paths": tmpl_paths,
+            "allowed_statuses": allowed_statuses or [], "strict_keys": strict_keys,
+            "field_types": ftypes, "explicit_config_files": list(dict.fromkeys(cfg_files)), "expects_png_preview": expects_png}
 
 
-def check_required_files(contract: dict, res_path: Path, cwd: Path, honest_partial: bool, no_renderer: bool, errors: list[str], warnings: list[str]) -> None:
-    """Verify every path declared in output_contract.required_files exists and is non-empty."""
-    for rel in contract.get("required_files") or []:
-        if Path(rel).name == res_path.name and (res_path.parent / rel).resolve() == res_path.resolve():
-            continue
+def check_required_files(contract: dict, res_obj: dict, res_path: Path, cwd: Path, honest_partial: bool, no_renderer: bool, errors: list[str], warnings: list[str]) -> None:
+    excuse = json.dumps([res_obj.get("limits"), res_obj.get("uncertainty")], ensure_ascii=False).lower()
+    for rel in contract.get("literal_files") or []:
+        if Path(rel).name == res_path.name and (res_path.parent / rel).resolve() == res_path.resolve(): continue
         target = _resolve(rel, res_path.parent, cwd)
-        ext = target.suffix.lower()
         if not target.is_file() or target.stat().st_size == 0:
-            if ext == ".png" and honest_partial and no_renderer:
-                warnings.append(f"[Check 15] missing required PNG {rel} exempted (no renderer)")
-            else:
-                errors.append(f"[Check 2] missing required file: {rel}")
+            if target.suffix.lower() == ".png" and honest_partial and no_renderer: warnings.append(f"[Check 15] missing required PNG {rel} exempted (no renderer)")
+            elif honest_partial and (rel.lower() in excuse or Path(rel).stem.lower() in excuse): warnings.append(f"[Check 15] missing required file {rel} exempted by partial limits")
+            else: errors.append(f"[Check 2] missing required file: {rel}")
+    for pat in contract.get("glob_patterns") or []:
+        if not any(p.is_file() and p.stat().st_size > 0 for p in res_path.parent.glob(pat)):
+            if Path(pat).suffix.lower() == ".png" and honest_partial and no_renderer: warnings.append(f"[Check 15] required PNG pattern {pat} exempted (no renderer)")
+            else: errors.append(f"[Check 2] no files matched required pattern: {pat}")
+    for tpl in contract.get("template_paths") or []:
+        warnings.append(f"[Check 2] template required_files entry needs manual/figure coverage check: {tpl}")
 
 def extract_audit_targets(result_obj: dict, result_dir: Path, cwd: Path) -> dict:
     artifacts, fig_items, configs, seen, invalid = [], [], {}, set(), []
@@ -192,14 +194,11 @@ def _merge_fig_constraints(case_obj: dict) -> tuple[Any, dict, dict]:
 
 
 def _parse_asset_entries(raw_assets: Any) -> list[tuple[str, str]]:
-    def path_of(obj):
-        return str(obj.get("path") or obj.get("source") or obj.get("file") or "") if isinstance(obj, dict) else str(obj or "")
-    if isinstance(raw_assets, dict):
-        return [(str(k), path_of(v)) for k, v in raw_assets.items()]
+    path_of = lambda obj: str(obj.get("path") or obj.get("source") or obj.get("file") or "") if isinstance(obj, dict) else str(obj or "")
+    if isinstance(raw_assets, dict): return [(str(k), path_of(v)) for k, v in raw_assets.items()]
     entries = []
     for i, item in enumerate(raw_assets if isinstance(raw_assets, list) else []):
-        if not isinstance(item, (str, dict)):
-            continue
+        if not isinstance(item, (str, dict)): continue
         path = path_of(item)
         aid = (item.get("id") or item.get("asset_id") or item.get("name")) if isinstance(item, dict) else None
         entries.append((str(aid or Path(path).stem or f"asset_{i}"), path))
@@ -249,14 +248,10 @@ def check_texts(expected, probes, errors):
 
 def _stage_rows(raw):
     if isinstance(raw, dict):
-        for sid, val in raw.items():
-            yield str(sid), val if isinstance(val, dict) else {"asset_id": val}
+        for sid, val in raw.items(): yield str(sid), val if isinstance(val, dict) else {"asset_id": val}
     elif isinstance(raw, list):
         for val in raw:
-            if isinstance(val, dict):
-                sid = val.get("stage_id", val.get("id"))
-                if sid is not None:
-                    yield str(sid), val
+            if isinstance(val, dict) and (sid := val.get("stage_id", val.get("id"))) is not None: yield str(sid), val
 
 
 def check_stages(case, probes, configs, waived, errors, warnings, output_dir=None):

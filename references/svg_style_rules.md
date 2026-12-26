@@ -23,8 +23,9 @@ ET.SubElement(g, "use", {"href":"#"+sid, "data-asset-id":"cell",
 
 补齐文字和连接后用 `ET.ElementTree(root).write(path, encoding="utf-8")` 保存。仅在已确认旧 ID 时指定 `symbol_id`，默认使用 `inspect` 的稳定 `safe_prefix`。把返回值记入映射。
 
-- 函数保留原 `viewBox`（含非零原点）和根样式，隔离内部 ID、`href`、`url(#…)`、类名，展开简单类、ID 或标签选择器。无 `viewBox` 时按绝对宽高及 96 像素每英寸换算。原件不改。
-- 允许统一外部图标装饰色时，传 `color_map={"#3B82F6": "#B45309"}` 与 `preserve_colors={"#DC2626"}`：仅映射明确列入 `color_map` 且不在 `preserve_colors` 中的颜色，保留科学编码色与未授权原色。
+- 函数保留原 `viewBox`（含非零原点）和根样式，隔离内部 ID、`href`、`url(#…)`、类名，展开简单类、ID 或标签选择器并解析 CSS `var()`。无 `viewBox` 时按绝对宽高及 96 像素每英寸换算。原件不改。
+- 允许统一外部图标装饰色时，传 `color_map` 与 `preserve_colors`（支持 `#hex`/`rgb()`/`hsl()`/命名色并同步改写渐变 `<stop stop-color>`）；可用 `fit_symbol_use(parent, sid, aid, x, y, w, h, vb)` 等比居中放置防拉伸。
+- 对已有 SVG 原地统一风格可用 `python3 -B /skills/weekly-skill/scripts/style_apply.py restyle --src <in.svg> --dst <out.svg> --style <style_config.json>`（自动剥离内联 CSS、保护 `heatmap`/`legend`/`axis` 等科学编码色不变且统一字体）；新增结构化流程图可用 `style_apply.py compose`。
 - 复杂选择器、外部依赖、重复 ID、缺尺寸等须回看原件。函数拒绝时，先在副本展开样式或打包依赖，再按相同规则手工合并。检查渐变、裁切、蒙版和嵌套引用。不要用近似图标代替。
 - 以中心定位时左上角为中心减去半尺寸。旋转绕中心进行，文字保持正向。已知绝对坐标时勿再套原稿父级变换。用同一 `viewBox` 比例缩放。方向性器件核对接入口。
 - 一个 `data-node-id` 对应一个真实阶段，`data-asset-id` 放在实际实例上。旧图未标注时对照原件复核。有向直线可写 `data-from` 和 `data-to` 对应阶段号，工具会用放置中心提示方向疑点。抑制线、双向尺寸线、引线和无向连接保留语义。

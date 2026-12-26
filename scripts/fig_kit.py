@@ -62,9 +62,6 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         figures.append({"id": fid, "path": str(fp) if fp else None, "exists": ex, "kind": kind,
                         "svg_probe": probe_svg(fp) if (ex and ext == ".svg") else None,
                         "png_probe": probe_png(fp) if (ex and ext in (".png", ".jpg", ".jpeg", ".webp")) else None})
-    if contract.get("required_files"):
-        known_ids = {f["id"] for f in figures} | {Path(f["path"]).stem for f in figures if f.get("path")}
-        contract["missing_required_figures"] = [rf for rf in contract["required_files"] if Path(rf).suffix.lower() in (".svg", ".png") and Path(rf).stem not in known_ids]
     seen_assets, assets = set(), []
     def _mk_asset(aid: str, ap: Path, unreg: bool = False) -> dict:
         ex, ext = (ap.exists() and ap.stat().st_size > 0), ap.suffix.lower()
@@ -130,6 +127,34 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     for rs in ref_styles: _absorb_probe(rs.get("png_probe") or rs.get("svg_probe"), f"reference:{Path(rs['path']).name}")
     for fg in figures: _absorb_probe(fg.get("svg_probe") or fg.get("png_probe"), f"figure:{fg['id']}")
     inferred_baseline = {"source_priority": list(dict.fromkeys(prio)), "background_hex": bg_inferred or "#FFFFFF", "palette_hex": list(dict.fromkeys(pal_inferred))[:10], "recommended_font_family": env["recommended_font_family"], "canvas_viewbox": vb_inferred, "marker_ids": list(dict.fromkeys(markers_inferred))}
+    known_ids = {f["id"].lower() for f in figures} | {Path(f["path"]).stem.lower() for f in figures if f.get("path")}
+    aux_re = re.compile(r"(?:style_sheet|contact_sheet|preview|thumbnail)", re.I)
+    var_re = re.compile(r"_(?:final|revised|v\d+|draft|fixed|preview|annotated)$", re.I)
+    missing_req: list[str] = []
+    for rf in contract.get("literal_files") or []:
+        if Path(rf).suffix.lower() not in (".svg", ".png") or aux_re.search(rf): continue
+        stem = Path(rf).stem.lower()
+        base_stem = var_re.sub("", stem)
+        if stem in known_ids or (base_stem != stem and base_stem in known_ids): continue
+        missing_req.append(rf)
+    contract["missing_required_figures"] = missing_req
+    new_fig_plan: list[dict] = []
+    if missing_req:
+        has_img_gen = bool(env.get("image_gen_tools") or env.get("image_env_keys"))
+        has_vec_assets = any(a.get("exists") for a in assets)
+        by_stem: dict[str, list[str]] = {}
+        for rf in missing_req: by_stem.setdefault(Path(rf).stem, []).append(rf)
+        for stem, paths in by_stem.items():
+            mode = "compose" if (has_vec_assets or not has_img_gen) else "image"
+            item = {"figure_id": stem, "target_paths": paths, "suggested_mode": mode,
+                    "style_lock": {"palette_hex": inferred_baseline["palette_hex"], "background_hex": inferred_baseline["background_hex"],
+                                   "font_family": inferred_baseline["recommended_font_family"], "canvas_viewbox": inferred_baseline["canvas_viewbox"]},
+                    "reference_paths": [r["path"] for r in ref_styles if r.get("exists")],
+                    "available_assets": [a["id"] for a in assets if a.get("exists")]}
+            new_fig_plan.append(item)
+        if emit_path := getattr(args, "emit_image_requests", None):
+            ep = Path(emit_path); ep.parent.mkdir(parents=True, exist_ok=True)
+            ep.write_text(json.dumps({"case_id": case_id, "requests": new_fig_plan}, ensure_ascii=False, indent=2), encoding="utf-8")
     brief = getattr(args, "brief", False)
     if brief:
         constraints.pop("task_md_excerpt")
@@ -144,7 +169,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                     item[key] = {k:v for k,v in item[key].items() if k in keep and v not in (None, [], "")}
     report = dict(case_id=case_id, task_mode=task_mode, output_contract=contract, figures=figures, assets=assets,
                   reference_styles=ref_styles, existing_configs=existing_configs, inferred_style_baseline=inferred_baseline,
-                  constraints=constraints, env=env, warnings=warnings)
+                  new_figure_plan=new_fig_plan, constraints=constraints, env=env, warnings=warnings)
     print(json.dumps(report, ensure_ascii=False, indent=None if brief else 2))
     return 0
 
@@ -177,7 +202,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     status_val = str(res_obj.get("status") or "").lower()
     honest_partial, no_renderer = status_val in ("partial", "needs_review") and bool(res_obj.get("limits") or res_obj.get("uncertainty")), env["best_renderer"] is None
     _check_series(case_obj, res_obj, targets, honest_partial and no_renderer, errors)
-    check_required_files(contract, res_path, cwd, honest_partial, no_renderer, errors, warnings)
+    check_required_files(contract, res_obj, res_path, cwd, honest_partial, no_renderer, errors, warnings)
     errors.extend(targets["errors"])
     originals = {_resolve(path, case_path.parent, cwd).resolve() for _, path, _ in figure_rows(case_obj) if path}
     originals.update(_resolve(path, case_path.parent, cwd).resolve() for _, path in
@@ -240,6 +265,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
             if not iref.startswith("data:") and "://" not in iref and (not (sp.parent / iref).resolve().exists() or (sp.parent / iref).resolve().stat().st_size == 0):
                 errors.append(f"[Check 8] broken <image> link in {fi['id']}: {iref}")
         if pr["risky_classes"] or pr["duplicate_css_classes"]: warnings.append(f"[Check 13] {fi['id']} risky/duplicate CSS classes: {pr['risky_classes'] or pr['duplicate_css_classes']}")
+        if pr["image_refs"] and not pr["text_list"]: warnings.append(f"[Check 15] {fi['id']} wraps raster <image> without editable <text> overlay")
         for gi in pr.get("geometry_issues") or []: warnings.append(f"[Check 17] {fi['id']} geometry: {gi}")
         if fi["png"] and fi["png"] in png_probes and (pp := png_probes[fi["png"]]).get("aspect_ratio") and pr.get("viewBox"):
             try:
@@ -307,6 +333,7 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_in = sub.add_parser("inspect"); p_in.add_argument("--input", required=True); p_in.add_argument("--task"); p_in.add_argument("--workdir")
     p_in.add_argument("--brief", action="store_true", help="omit large probe details and excerpts")
+    p_in.add_argument("--emit-image-requests", help="optional path to write new_figure_plan JSON")
     p_au = sub.add_parser("audit"); p_au.add_argument("--input", required=True); p_au.add_argument("--output", required=True); p_au.add_argument("--render", action="store_true"); p_au.add_argument("--inline-assets", action="store_true")
     ns = ap.parse_args(); return cmd_inspect(ns) if ns.cmd == "inspect" else cmd_audit(ns)
 if __name__ == "__main__": sys.exit(main())

@@ -29,13 +29,13 @@
 {
   "canvas":{"width":800,"height":480,"background":"#FFFFFF","orientation":"LR"},
   "palette":{"ink":"#173A42","liquid":"#167B72","panel":"#E4F3F5"},
-  "roles":{"label":{"fill":"#173A42"},"value":{"fill":"#167B72"}},
+  "roles":{"label":{"fill":["#173A42","#B91C1C"]},"value":{"fill":"#167B72"}},
   "fonts":{"family":"Noto Sans CJK SC, Arial, sans-serif","sizes":{"title":26,"body":18,"note":15}},
   "layout":{"title_xy":[32,48],"content_bounds":[32,76,768,440]},
   "stroke":{"connector_width":2,"radius":8,"arrow":"flow"}
 }
 ```
-> 若图稿元素标注了 `data-role` 且配置中 `roles` 明确声明了 Hex 颜色，`audit` 会校验实际 `fill`/`stroke` 与角色绑定一致；未标注 `data-role` 的图稿不受影响。
+> `roles` 可选，支持单值、多合法值列表及 `exempt_ids`/`element_styles`；审计仅在显式跨互斥角色颜色互换时阻断，局部例外色、`<g>` 继承色与未标注图稿绝不误杀。
 
 `asset_mapping.json` 的 `source` 指向输入原件，`file` 指向随交付携带的可复用副本。同名素材容易混淆时，给副本记录实际 `sha256`，审计会核对文件内容。坐标和旋转按需记录，写清基准。表内不要复制整幅图的拓扑。
 
